@@ -1,19 +1,22 @@
 //! Plotter backend for egui
 
+mod glow_backend;
+
+use egui::{
+    epaint::{PathShape, TextShape}, Align, Align2, Color32, FontFamily as EguiFontFamily, FontId, PaintCallback, Pos2,
+    Rect, Stroke,
+    Ui,
+};
+use plotters_backend::{
+    text_anchor::{HPos, Pos, VPos}, BackendColor, BackendCoord, BackendStyle, BackendTextStyle, DrawingBackend,
+    DrawingErrorKind,
+    FontFamily as PlottersFontFamily,
+};
 use std::error::Error as ErrorTrait;
 use std::f32::consts::FRAC_PI_2;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::{Add, AddAssign, MulAssign, Sub, SubAssign};
-
-use egui::{
-    epaint::{PathShape, TextShape},
-    Align, Align2, Color32, FontFamily as EguiFontFamily, FontId, Pos2, Rect, Stroke, Ui,
-};
-use plotters_backend::{
-    text_anchor::{HPos, Pos, VPos},
-    BackendColor, BackendCoord, BackendStyle, BackendTextStyle, DrawingBackend, DrawingErrorKind,
-    FontFamily as PlottersFontFamily,
-};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy)]
 /// Error to be returned by the backend. Since egui doesn't return any errors
@@ -174,6 +177,8 @@ impl From<EguiBackendColor> for Color32 {
     }
 }
 
+type PolygonRenderer = glow_backend::PolygonRenderer;
+
 /// Plotter backend for egui; simply provide a reference to the ui element to
 /// use.
 pub struct EguiBackend<'a> {
@@ -181,6 +186,7 @@ pub struct EguiBackend<'a> {
     x: i32,
     y: i32,
     scale: f32,
+    gl_resources: Arc<Mutex<Option<PolygonRenderer>>>,
 }
 
 impl<'a> EguiBackend<'a> {
@@ -192,6 +198,7 @@ impl<'a> EguiBackend<'a> {
             x: 0,
             y: 0,
             scale: 1.0,
+            gl_resources: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -327,7 +334,7 @@ impl<'a> DrawingBackend for EguiBackend<'a> {
 
         let Pos { h_pos, v_pos } = style.anchor();
 
-        // !TODO! Find a slightly more eligant rotation function.
+        // !TODO! Find a slightly more elegant rotation function.
         let mut anchor = Align2([
             match h_pos {
                 HPos::Left => Align::LEFT,
@@ -412,14 +419,63 @@ impl<'a> DrawingBackend for EguiBackend<'a> {
             })
             .collect();
 
-        let color: Color32 = EguiBackendColor::from(style.color()).into();
+        let color = style.color();
 
-        let stroke = Stroke::NONE;
+        let resources = self.gl_resources.clone();
 
-        let shape = PathShape::convex_polygon(points, color, stroke);
+        let callback = PaintCallback {
+            rect: bounds,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                draw_polygon_with_resources(&info, painter, &points, color, &resources);
+            })),
+        };
 
-        painter.add(shape);
+        painter.add(callback);
 
         Ok(())
     }
+}
+
+fn convert_to_screen_coords(points: &[Pos2], info: &egui::PaintCallbackInfo) -> Vec<f32> {
+    points
+        .iter()
+        .flat_map(|point| {
+            // Convert screen coordinates to NDC
+            let ndc_x = (point.x - info.viewport.left()) / info.viewport.width() * 2.0 - 1.0;
+            let ndc_y = 1.0 - (point.y - info.viewport.top()) / info.viewport.height() * 2.0;
+            [ndc_x, ndc_y]
+        })
+        .collect()
+}
+fn draw_polygon_with_resources(
+    info: &egui::PaintCallbackInfo,
+    painter: &eframe::egui_glow::Painter,
+    points: &[Pos2],
+    color: BackendColor,
+    resources: &Arc<Mutex<Option<PolygonRenderer>>>,
+) {
+    let gl = painter.gl();
+
+    // Get or create renderer
+    let mut resources_guard = resources.lock().unwrap();
+    if resources_guard.is_none() {
+        *resources_guard = Some(PolygonRenderer::new(gl));
+    }
+    let renderer = resources_guard.as_ref().unwrap();
+
+    // Convert coordinates and render
+    let vertices = convert_to_screen_coords(points, info);
+
+    fn to_gl_color(color: BackendColor) -> [f32; 4] {
+        [
+            color.rgb.0 as f32 / 255.0,
+            color.rgb.1 as f32 / 255.0,
+            color.rgb.2 as f32 / 255.0,
+            color.alpha as f32,
+        ]
+    }
+
+    let color = to_gl_color(color);
+
+    renderer.render(gl, &vertices, color);
 }
